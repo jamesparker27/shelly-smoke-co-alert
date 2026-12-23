@@ -1,0 +1,324 @@
+// Shelly Plus Uni: Event-Driven Wake + 250ms Counter/Supervisor Smoke & CO Classifier
+let HA_IP = "xxx.xxx.x.xx";
+let CONFIG = {
+  deviceId: "office",            // <-- CHANGE PER SHELLY (e.g., "office", "bedroom")
+  deviceName: "Office",          // <-- Friendly name shown in logs/alerts
+  haWebhookUrl: "http://" + HA_IP + ":8123/api/webhook/shelly_smoke_co_alert",
+  voltmeterId: 100,              // ANALOG IN (White) - voltmeter:100
+  counterId: 2,                  // COUNT IN (Purple) - input:2
+  emergencyHoldMs: 12000,        // 12s active alarm = Real Emergency (sends iPhone alert)
+  smokeContinuousMs: 1200,       // 1.2s uninterrupted >=5.0V = Continuous Fire signal
+  smokeTestMaxMs: 8000,          // < 8.0s smoke burst = Smoke Test; >= 8.0s = Real Smoke Detected
+  maxPulseOnMs: 600,             // Signal >=5.0V ON > 0.6s = Smoke block (blank falling-edge count)
+  fallingEdgeBlankMs: 1500,      // Ignore falling-edge counter tick for 1.5s after Smoke block drops
+  coMaxGapMs: 5000,              // Max gap between periodic CO pulses (5.0s, covers 3000ms cadence)
+  coPulsesRequired: 2,           // 2 periodic pulses confirms CO alarm (including self-test)
+  testWindowMs: 15000,           // Smoke followed by CO within 15s = Self-Test Button
+  smokeClearMs: 2500,            // 2.5s quiet clears standalone smoke_test / smoke_visual
+  coClearMs: 5000,               // 5.0s quiet clears co_visual & counter simultaneously
+  highThreshV: 5.0,              // ~9.1V active Fire signal
+  supervisorMs: 250,             // Active polling timer (250ms = 4 ticks/sec, sleeps when idle)
+  emergencyRetryMs: 2000         // Retry unacknowledged emergency webhook every 2s until 200 OK
+};
+
+let currentState = "init";
+let activeAlarmType = "none";
+let emergencyLocked = false;
+let wasEmergency = false;
+let lastVoltage = 0;
+let lastTotalCount = 0;
+let periodicCoPulses = 0;
+let lastPulseAt = 0;
+let alarmStartedAt = 0;
+let lastSmokeSeenAt = 0;
+let clearDeadlineAt = 0;
+let smokeHighSince = 0;
+let highVoltSince = 0;
+let isLongHighBlock = false;
+let blankCounterUntil = 0;
+let rpcInFlight = 0;
+let pendingWebhookState = null;
+let unackedEmergency = null;
+let lastEmergencyRetryAt = 0;
+let supervisorTimer = null;
+
+function stopSupervisorIfIdle(now) {
+  if (
+    supervisorTimer !== null &&
+    currentState === "clear" &&
+    lastVoltage < CONFIG.highThreshV &&
+    periodicCoPulses === 0 &&
+    !isLongHighBlock &&
+    now > blankCounterUntil &&
+    lastSmokeSeenAt === 0 &&
+    unackedEmergency === null
+  ) {
+    Timer.clear(supervisorTimer);
+    supervisorTimer = null;
+    print("[Supervisor] Idle -> Sleeping (0% CPU)");
+  }
+}
+
+function startSupervisor() {
+  if (supervisorTimer !== null) return;
+  print("[Supervisor] Event detected -> Waking 250ms loop");
+  supervisorTimer = Timer.set(CONFIG.supervisorMs, true, runSupervisorTick);
+}
+
+function sendWebhook(payloadState) {
+  let isEmergency = (payloadState === "smoke_emergency" || payloadState === "co_emergency");
+  if (isEmergency) {
+    unackedEmergency = payloadState;
+    lastEmergencyRetryAt = Date.now();
+  }
+
+  if (rpcInFlight >= 2) {
+    if (payloadState !== "pulse_update") {
+      pendingWebhookState = payloadState;
+    }
+    return;
+  }
+  rpcInFlight++;
+  try {
+    Shelly.call("HTTP.POST", {
+      url: CONFIG.haWebhookUrl,
+      content_type: "application/json",
+      timeout: 4,
+      body: JSON.stringify({
+        device_id: CONFIG.deviceId,
+        device_name: CONFIG.deviceName,
+        state: payloadState,
+        classification: currentState,
+        alarm_type: activeAlarmType,
+        pulse_count: periodicCoPulses
+      })
+    }, function (res, err_code, err_msg) {
+      rpcInFlight = Math.max(0, rpcInFlight - 1);
+      if (err_code !== 0 || !res || res.code !== 200) {
+        print("[Webhook] Failed (" + payloadState + "): " + (err_code !== 0 ? err_msg : ("HTTP " + (res ? res.code : "?"))));
+      } else if (isEmergency && unackedEmergency === payloadState) {
+        unackedEmergency = null;
+        print("[Webhook] Emergency ACKed (200 OK): " + payloadState);
+      }
+
+      if (pendingWebhookState !== null && rpcInFlight < 2) {
+        let nextState = pendingWebhookState;
+        pendingWebhookState = null;
+        sendWebhook(nextState);
+      }
+    });
+  } catch (e) {
+    rpcInFlight = Math.max(0, rpcInFlight - 1);
+  }
+}
+
+function resetHardwareCounter() {
+  lastTotalCount = 0;
+  periodicCoPulses = 0;
+  lastPulseAt = 0;
+  if (rpcInFlight >= 3) return;
+  rpcInFlight++;
+  Shelly.call("Input.ResetCounters", { id: CONFIG.counterId }, function () {
+    rpcInFlight = Math.max(0, rpcInFlight - 1);
+    print("[Counter] Hardware Counter Reset -> 0");
+  });
+}
+
+function setClassification(newState) {
+  if (currentState === newState) return;
+  currentState = newState;
+  print("[" + CONFIG.deviceName + "] Alarm State -> " + newState + " (type: " + activeAlarmType + ")");
+
+  if (newState === "smoke_emergency" || newState === "co_emergency") {
+    emergencyLocked = true;
+    wasEmergency = true;
+    print("[Lock] Emergency state locked until clear");
+  }
+
+  if (newState === "clear") {
+    if (wasEmergency) lastSmokeSeenAt = 0;
+    emergencyLocked = false;
+    wasEmergency = false;
+    unackedEmergency = null;
+    activeAlarmType = "none";
+    alarmStartedAt = 0;
+    clearDeadlineAt = 0;
+    smokeHighSince = 0;
+    if (pendingWebhookState === "smoke_test" || pendingWebhookState === "smoke_visual" || pendingWebhookState === "co_visual") {
+      pendingWebhookState = null;
+    }
+    resetHardwareCounter();
+  }
+
+  sendWebhook(newState);
+}
+function processVoltage(v, now) {
+  lastVoltage = v;
+
+  if (v >= CONFIG.highThreshV) {
+    startSupervisor();
+    if (highVoltSince === 0) highVoltSince = now;
+    else if (!isLongHighBlock && (now - highVoltSince) > CONFIG.maxPulseOnMs) {
+      isLongHighBlock = true;
+      print("[Volt] >=5V ON > " + CONFIG.maxPulseOnMs + "ms -> armed falling-edge blanking");
+    }
+    if (isLongHighBlock) blankCounterUntil = now + CONFIG.fallingEdgeBlankMs;
+  } else {
+    if (isLongHighBlock) {
+      blankCounterUntil = now + CONFIG.fallingEdgeBlankMs;
+      isLongHighBlock = false;
+    }
+    highVoltSince = 0;
+    smokeHighSince = 0;
+    return;
+  }
+
+  if (activeAlarmType === "co" || activeAlarmType === "test" || periodicCoPulses >= CONFIG.coPulsesRequired) {
+    smokeHighSince = 0;
+    return;
+  }
+
+  if (smokeHighSince === 0) smokeHighSince = now;
+  if ((now - smokeHighSince) >= CONFIG.smokeContinuousMs) {
+    lastSmokeSeenAt = now;
+    if (activeAlarmType !== "smoke") {
+      activeAlarmType = "smoke";
+      alarmStartedAt = now;
+      setClassification("smoke_test");
+    }
+    if ((now - alarmStartedAt) >= CONFIG.smokeTestMaxMs && currentState === "smoke_test") {
+      setClassification("smoke_visual");
+    }
+    clearDeadlineAt = now + CONFIG.smokeClearMs;
+    if ((now - alarmStartedAt) >= CONFIG.emergencyHoldMs && currentState !== "smoke_emergency") {
+      setClassification("smoke_emergency");
+    }
+  }
+}
+
+function processCounter(newTotal, now) {
+  if (newTotal < lastTotalCount) {
+    lastTotalCount = newTotal;
+    return;
+  }
+  if (newTotal === lastTotalCount) return;
+
+  startSupervisor();
+  let added = newTotal - lastTotalCount;
+  lastTotalCount = newTotal;
+
+  if (isLongHighBlock || now <= blankCounterUntil) {
+    print("[Counter] Ignored " + added + " Smoke falling-edge pulse(s)");
+    if (activeAlarmType !== "co" && activeAlarmType !== "test" && !emergencyLocked) {
+      resetHardwareCounter();
+    }
+    return;
+  }
+
+  let gap = lastPulseAt > 0 ? (now - lastPulseAt) : 0;
+  lastPulseAt = now;
+
+  if (periodicCoPulses === 0 || gap > CONFIG.coMaxGapMs) {
+    periodicCoPulses = added;
+    print("[Counter] Pulse #1 received");
+  } else {
+    periodicCoPulses += added;
+    print("[Counter] Periodic Pulse #" + periodicCoPulses + " (gap: " + gap + "ms)");
+  }
+
+  let isSelfTest = (activeAlarmType === "test") || (lastSmokeSeenAt > 0 && (now - lastSmokeSeenAt) <= CONFIG.testWindowMs);
+  let requiredPulses = CONFIG.coPulsesRequired;
+
+  let stateChanged = false;
+  if (periodicCoPulses >= requiredPulses) {
+    smokeHighSince = 0;
+    if (emergencyLocked) {
+      clearDeadlineAt = now + CONFIG.coClearMs;
+    } else {
+      let prevState = currentState;
+      if (isSelfTest) {
+        activeAlarmType = "test";
+        setClassification("co_visual");
+      } else {
+        activeAlarmType = "co";
+        if (alarmStartedAt === 0) alarmStartedAt = now;
+        if (currentState !== "co_emergency") setClassification("co_visual");
+      }
+      stateChanged = (currentState !== prevState);
+      clearDeadlineAt = now + CONFIG.coClearMs;
+    }
+  }
+
+  if (!stateChanged) {
+    sendWebhook("pulse_update");
+  }
+}
+
+function runSupervisorTick() {
+  let now = Date.now();
+
+  let inp = Shelly.getComponentStatus("input:" + CONFIG.counterId);
+  if (inp && inp.counts && typeof inp.counts.total === "number") {
+    processCounter(inp.counts.total, now);
+  }
+
+  if (lastVoltage >= CONFIG.highThreshV) {
+    processVoltage(lastVoltage, now);
+  }
+
+  if (periodicCoPulses === 1 && lastPulseAt > 0 && (now - lastPulseAt) > CONFIG.coMaxGapMs) {
+    periodicCoPulses = 0;
+    lastPulseAt = 0;
+    if (activeAlarmType !== "test" && activeAlarmType !== "co") {
+      if (lastTotalCount > 0) resetHardwareCounter();
+      if (currentState !== "clear") {
+        setClassification("clear");
+      } else {
+        sendWebhook("pulse_update");
+      }
+    }
+  }
+
+  if (activeAlarmType === "co" && alarmStartedAt > 0 && (now - alarmStartedAt) >= CONFIG.emergencyHoldMs) {
+    if (currentState !== "co_emergency") setClassification("co_emergency");
+  }
+
+  if (unackedEmergency !== null && rpcInFlight === 0 && (now - lastEmergencyRetryAt) >= CONFIG.emergencyRetryMs) {
+    print("[Webhook] Retrying unacknowledged emergency: " + unackedEmergency);
+    sendWebhook(unackedEmergency);
+  }
+
+  if (lastSmokeSeenAt > 0 && (now - lastSmokeSeenAt) > CONFIG.testWindowMs) {
+    lastSmokeSeenAt = 0;
+  }
+  if (currentState !== "clear" && clearDeadlineAt > 0 && now >= clearDeadlineAt) {
+    setClassification("clear");
+  }
+
+  stopSupervisorIfIdle(now);
+}
+
+Shelly.addStatusHandler(function (event) {
+  if (!event || !event.component || !event.delta) return;
+  let now = Date.now();
+  if (event.component === "voltmeter:" + CONFIG.voltmeterId && typeof event.delta.voltage === "number") {
+    processVoltage(event.delta.voltage, now);
+  } else if (event.component === "input:" + CONFIG.counterId && event.delta.counts && typeof event.delta.counts.total === "number") {
+    processCounter(event.delta.counts.total, now);
+  }
+});
+
+let initVm = Shelly.getComponentStatus("voltmeter:" + CONFIG.voltmeterId);
+if (initVm && typeof initVm.voltage === "number") {
+  lastVoltage = initVm.voltage;
+}
+
+lastSmokeSeenAt = 0;
+emergencyLocked = false;
+wasEmergency = false;
+if (lastVoltage >= CONFIG.highThreshV) {
+  processVoltage(lastVoltage, Date.now());
+} else {
+  setClassification("clear");
+}
+print("On-Demand Event/250ms Classifier Ready for " + CONFIG.deviceName);

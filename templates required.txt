@@ -1,0 +1,83 @@
+# Used by Smoke/CO automation
+- trigger:
+    - platform: webhook
+      webhook_id: shelly_smoke_co_alert
+      allowed_methods:
+        - POST
+      local_only: true
+    - platform: homeassistant
+      event: start
+    - platform: state
+      entity_id: switch.office_fire_detector_interface_test_script_1
+  sensor:
+    - name: "Smoke & CO Classifier State"
+      unique_id: shelly_smoke_co_classifier_state
+      icon: mdi:smoke-detector-variant
+      availability: "{{ is_state('switch.office_fire_detector_interface_test_script_1', 'on') }}"
+      state: >
+        {% if trigger.platform == 'homeassistant' %}
+          Clear
+        {% elif trigger.platform == 'webhook' and trigger.json.device_id == 'office' %}
+          {% set st = trigger.json.classification | default(trigger.json.state) %}
+          {% set atype = trigger.json.alarm_type | default('none') %}
+          {% if st == 'smoke_emergency' %}
+            Smoke Emergency
+          {% elif st == 'co_emergency' %}
+            CO Emergency
+          {% elif st == 'smoke_test' %}
+            Smoke Test Detected
+          {% elif st == 'smoke_visual' %}
+            Smoke Detected
+          {% elif st == 'co_visual' and atype == 'test' %}
+            CO Test Detected
+          {% elif st == 'co_visual' %}
+            CO Detected
+          {% elif st == 'clear' %}
+            Clear
+          {% else %}
+            {{ this.state | default('Clear') }}
+          {% endif %}
+        {% else %}
+          {{ this.state | default('Clear') }}
+        {% endif %}
+
+    - name: "Office CO Live Pulses"
+      unique_id: office_co_live_pulses
+      icon: mdi:counter
+      unit_of_measurement: "pulses"
+      availability: "{{ is_state('switch.office_fire_detector_interface_test_script_1', 'on') }}"
+      state: >
+        {% if trigger.platform in ['homeassistant', 'state'] %}
+          0
+        {% elif trigger.platform == 'webhook' and trigger.json.device_id == 'office' and trigger.json.pulse_count is defined %}
+          {{ trigger.json.pulse_count | int(0) }}
+        {% else %}
+          {{ states('sensor.office_co_live_pulses') | int(0) }}
+        {% endif %}
+
+  binary_sensor:
+    - name: "Hardwired Smoke Alarm"
+      unique_id: shelly_hardwired_smoke_alarm
+      device_class: smoke
+      availability: "{{ is_state('switch.office_fire_detector_interface_test_script_1', 'on') }}"
+      state: >
+        {% if trigger.platform == 'homeassistant' %}
+          false
+        {% elif trigger.platform == 'webhook' and trigger.json.device_id == 'office' %}
+          {{ (trigger.json.classification | default(trigger.json.state)) in ['smoke_test', 'smoke_visual', 'smoke_emergency'] }}
+        {% else %}
+          {{ this.state }}
+        {% endif %}
+
+    - name: "Hardwired Carbon Monoxide Alarm"
+      unique_id: shelly_hardwired_co_alarm
+      device_class: carbon_monoxide
+      availability: "{{ is_state('switch.office_fire_detector_interface_test_script_1', 'on') }}"
+      state: >
+        {% if trigger.platform == 'homeassistant' %}
+          false
+        {% elif trigger.platform == 'webhook' and trigger.json.device_id == 'office' %}
+          {{ (trigger.json.classification | default(trigger.json.state)) in ['co_visual', 'co_emergency'] }}
+        {% else %}
+          {{ this.state }}
+        {% endif %}
